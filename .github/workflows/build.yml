@@ -27,7 +27,7 @@ jobs:
         run: chmod 755 layout/DEBIAN/postinst layout/DEBIAN/prerm
 
       - name: Compilar
-        run: make package FINALPACKAGE=1
+        run: make package FINALPACKAGE=1 SDKVERSION=16.5
 
       - name: Enviar .deb
         uses: actions/upload-artifact@v4
