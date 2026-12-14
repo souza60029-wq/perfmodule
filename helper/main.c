@@ -17,6 +17,8 @@
 #include <dirent.h>
 #include <fcntl.h>
 #include <sys/stat.h>
+#include <sys/select.h>
+#include <notify.h>
 #include <sys/types.h>
 #include <CoreFoundation/CoreFoundation.h>
 
@@ -30,6 +32,9 @@
 #define INSTALL_CONF "/var/jb/var/mobile/Library/PerfModule/install.conf"
 #define INSTALL_LOG "/var/tmp/pm-installd.log"
 #define PLACEHOLDER_EXE "pm-nenhum-processo"
+#define PREFS_A "/var/mobile/Library/Preferences/com.rhuan.perfmodule.plist"
+#define PREFS_B "/var/jb/var/mobile/Library/Preferences/com.rhuan.perfmodule.plist"
+#define NOTIF_PREFS "com.rhuan.perfmodule/changed"
 #define CICLO_S 60
 #define RESCAN_S 300
 #define APPS_A_CADA_S 600
@@ -41,6 +46,7 @@ static int g_napps = 0;
 static char g_cont[MAXAPPS][512];
 static int g_off = 0;
 static int g_installd = 0;
+static time_t g_prefs_mtime = 0;
 static char g_ios[32] = "18.0";
 static time_t g_cfg_mtime = 0, g_last_scan = 0, g_last_apps = 0;
 
@@ -299,6 +305,113 @@ static int ler_config(int forcar) {
     return 1;
 }
 
+// ---------- painel em Ajustes (preferencias) ----------
+// O painel grava com.rhuan.perfmodule.plist; aqui isso vira o config.txt que os apps leem.
+typedef struct { char ids[MAXAPPS][160]; int n; } AppAcc;
+
+static void cb_app(const void *k, const void *v, void *ctx) {
+    AppAcc *a = (AppAcc *)ctx;
+    if (!k || CFGetTypeID(k) != CFStringGetTypeID()) return;
+    char key[260];
+    if (!CFStringGetCString((CFStringRef)k, key, sizeof key, kCFStringEncodingUTF8)) return;
+    if (strncmp(key, "app.", 4) != 0) return;
+    int on = v && CFGetTypeID(v) == CFBooleanGetTypeID() && CFBooleanGetValue((CFBooleanRef)v);
+    if (!on) return;
+    const char *id = key + 4;
+    if (!id_valido(id) || a->n >= MAXAPPS) return;
+    for (int i = 0; i < a->n; i++)
+        if (strcmp(a->ids[i], id) == 0) return;
+    snprintf(a->ids[a->n++], sizeof a->ids[0], "%s", id);
+}
+
+static int dict_bool(CFDictionaryRef d, const char *key, int def) {
+    CFStringRef k = CFStringCreateWithCString(NULL, key, kCFStringEncodingUTF8);
+    CFTypeRef v = CFDictionaryGetValue(d, k);
+    CFRelease(k);
+    if (!v) return def;
+    if (CFGetTypeID(v) == CFBooleanGetTypeID()) return CFBooleanGetValue((CFBooleanRef)v) ? 1 : 0;
+    if (CFGetTypeID(v) == CFNumberGetTypeID()) {
+        int x = def;
+        CFNumberGetValue((CFNumberRef)v, kCFNumberIntType, &x);
+        return x != 0;
+    }
+    return def;
+}
+
+static double dict_num(CFDictionaryRef d, const char *key, double def) {
+    CFStringRef k = CFStringCreateWithCString(NULL, key, kCFStringEncodingUTF8);
+    CFTypeRef v = CFDictionaryGetValue(d, k);
+    CFRelease(k);
+    if (v && CFGetTypeID(v) == CFNumberGetTypeID()) {
+        double x = def;
+        CFNumberGetValue((CFNumberRef)v, kCFNumberDoubleType, &x);
+        return x;
+    }
+    return def;
+}
+
+static const char *prefs_path(time_t *mt) {
+    struct stat a, b;
+    int ha = stat(PREFS_A, &a) == 0, hb = stat(PREFS_B, &b) == 0;
+    if (!ha && !hb) return NULL;
+    if (ha && (!hb || a.st_mtime >= b.st_mtime)) { *mt = a.st_mtime; return PREFS_A; }
+    *mt = b.st_mtime;
+    return PREFS_B;
+}
+
+// devolve 1 se leu preferencias novas e reescreveu o config.txt
+static int gerar_config_de_prefs(int forcar) {
+    time_t mt = 0;
+    const char *p = prefs_path(&mt);
+    if (!p) return 0;
+    if (!forcar && mt == g_prefs_mtime) return 0;
+    CFDictionaryRef d = read_plist(p);
+    if (!d) return 0;
+    g_prefs_mtime = mt;
+
+    int ativo = dict_bool(d, "ativo", 1);
+    int inst = dict_bool(d, "installd", 0);
+    double esc = dict_num(d, "escala", 0.75);
+    if (esc < 0.5 || esc > 1.0) esc = 0.75;
+    char modo[16] = "view", ios[32] = "18.0", manual[1024] = "";
+    char tmp[32] = "";
+    if (dict_str(d, "modo", tmp, sizeof tmp) && strcmp(tmp, "layer") == 0) snprintf(modo, sizeof modo, "layer");
+    if (dict_str(d, "ios_falso", tmp, sizeof tmp)) {
+        int ok = (strlen(tmp) >= 2 && strlen(tmp) <= 12);
+        for (const char *c = tmp; *c && ok; c++)
+            if (!(isdigit((unsigned char)*c) || *c == '.')) ok = 0;
+        if (ok) snprintf(ios, sizeof ios, "%s", tmp);
+    }
+    dict_str(d, "app_manual", manual, sizeof manual);
+
+    AppAcc acc;
+    memset(&acc, 0, sizeof acc);
+    CFDictionaryApplyFunction(d, cb_app, &acc);
+    char *save = NULL;
+    for (char *tok = strtok_r(manual, ",; \t\n", &save); tok && acc.n < MAXAPPS; tok = strtok_r(NULL, ",; \t\n", &save)) {
+        if (!id_valido(tok)) continue;
+        int dup = 0;
+        for (int i = 0; i < acc.n; i++)
+            if (strcmp(acc.ids[i], tok) == 0) dup = 1;
+        if (!dup) snprintf(acc.ids[acc.n++], sizeof acc.ids[0], "%s", tok);
+    }
+    CFRelease(d);
+
+    FILE *f = open_out("config.txt", "w");
+    if (!f) return 0;
+    fputs("# Gerado pelo painel PerfModule (Ajustes). Mude la, nao aqui: este arquivo e reescrito.\n", f);
+    fprintf(f, "ativo=%s\n", ativo ? "sim" : "nao");
+    fprintf(f, "modo=%s\n", modo);
+    fprintf(f, "escala=%.2f\n", esc);
+    fputs("apps=", f);
+    for (int i = 0; i < acc.n; i++) fprintf(f, "%s%s", i ? "," : "", acc.ids[i]);
+    fputc('\n', f);
+    fprintf(f, "installd=%s\n", inst ? "sim" : "nao");
+    fprintf(f, "ios_falso=%s\n", ios);
+    fclose(f);
+    return 1;
+}
+
 // ---------- filtro de injecao ----------
 static void escrever_filtro(void) {
     char xml[4096];
@@ -491,7 +604,7 @@ static void escrever_leiame(void) {
     FILE *f = open_out("LEIA-ME-UPSCALE.txt", "w");
     if (!f) return;
     fputs("PerfModule - upscaler\n\n"
-          "config.txt          -> edite aqui: apps, escala, modo (o servico cria com valores padrao)\n"
+          "config.txt          -> gerado pelo painel em Ajustes > PerfModule (sem painel, voce pode editar a mao)\n"
           "apps_instalados.txt -> bundle ids dos apps instalados (para preencher 'apps=')\n"
           "ESTADO.txt          -> chave geral e estado da guarda de falhas por app\n"
           "upscale/            -> logs de cada app (resolucao real do desenho, FPS medio a cada 5 s)\n"
@@ -513,6 +626,9 @@ int main(void) {
     listar_apps();
     g_last_apps = time(NULL);
 
+    int nfd = -1, ntok = 0;
+    if (notify_register_file_descriptor(NOTIF_PREFS, &nfd, 0, &ntok) != 0) nfd = -1;
+
     int primeira = 1;
     while (!g_stop) {
         int forcar = primeira;
@@ -530,7 +646,8 @@ int main(void) {
             limpar_guardas();
             forcar = 1;
         }
-        int mudou = ler_config(forcar);
+        int do_painel = gerar_config_de_prefs(forcar);
+        int mudou = ler_config(forcar || do_painel);
         time_t agora = time(NULL);
         if (mudou || forcar) {
             escrever_filtro();
@@ -549,7 +666,21 @@ int main(void) {
             g_last_apps = agora;
         }
         primeira = 0;
-        if (!g_stop) sleep(CICLO_S);
+        if (!g_stop) {
+            if (nfd >= 0) {
+                fd_set rf;
+                FD_ZERO(&rf);
+                FD_SET(nfd, &rf);
+                struct timeval tv = { CICLO_S, 0 };
+                int r = select(nfd + 1, &rf, NULL, NULL, &tv);
+                if (r > 0) {
+                    int t;
+                    if (read(nfd, &t, sizeof t) > 0) sleep(2);   // da tempo do cfprefsd gravar o arquivo
+                }
+            } else {
+                sleep(CICLO_S);
+            }
+        }
     }
     return 0;
 }

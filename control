@@ -1,8 +1,8 @@
 Package: com.rhuan.perfmodule
-Name: PerfModule (base, upscaler e installd)
-Version: 0.2.0
+Name: PerfModule (painel, upscaler e installd)
+Version: 0.3.0
 Architecture: iphoneos-arm64
-Description: Base de seguranca, upscaler de resolucao e spoof de versao no installd
+Description: Painel em Ajustes, upscaler de resolucao, spoof de versao no installd e base de seguranca
 Maintainer: Rhuan
 Author: Rhuan
 Section: Tweaks

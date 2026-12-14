@@ -1,0 +1,139 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>title</key>
+	<string>PerfModule</string>
+	<key>items</key>
+	<array>
+		<dict>
+			<key>cell</key>
+			<string>PSGroupCell</string>
+			<key>label</key>
+			<string>Upscaler</string>
+			<key>footerText</key>
+			<string>Chave geral. Desligada, nenhum app recebe o upscaler. Vale na próxima vez que o app for aberto (espere uns 20 segundos depois de mudar).</string>
+		</dict>
+		<dict>
+			<key>cell</key>
+			<string>PSSwitchCell</string>
+			<key>label</key>
+			<string>Upscaler ligado</string>
+			<key>key</key>
+			<string>ativo</string>
+			<key>default</key>
+			<true/>
+			<key>defaults</key>
+			<string>com.rhuan.perfmodule</string>
+			<key>PostNotification</key>
+			<string>com.rhuan.perfmodule/changed</string>
+		</dict>
+		<dict>
+			<key>cell</key>
+			<string>PSLinkCell</string>
+			<key>detail</key>
+			<string>PMAppsListController</string>
+			<key>label</key>
+			<string>Apps do upscaler</string>
+		</dict>
+		<dict>
+			<key>cell</key>
+			<string>PSGroupCell</string>
+			<key>label</key>
+			<string>Resolução</string>
+			<key>footerText</key>
+			<string>100% é a resolução nativa. 75% costuma dar um bom ganho de FPS. Se um jogo ficar com tela preta ou imagem quebrada, tente o modo Layer ou suba a escala.</string>
+		</dict>
+		<dict>
+			<key>cell</key>
+			<string>PSSliderCell</string>
+			<key>key</key>
+			<string>escala</string>
+			<key>default</key>
+			<real>0.75</real>
+			<key>min</key>
+			<real>0.5</real>
+			<key>max</key>
+			<real>1.0</real>
+			<key>showValue</key>
+			<true/>
+			<key>defaults</key>
+			<string>com.rhuan.perfmodule</string>
+			<key>PostNotification</key>
+			<string>com.rhuan.perfmodule/changed</string>
+		</dict>
+		<dict>
+			<key>cell</key>
+			<string>PSLinkListCell</string>
+			<key>label</key>
+			<string>Modo</string>
+			<key>key</key>
+			<string>modo</string>
+			<key>default</key>
+			<string>view</string>
+			<key>defaults</key>
+			<string>com.rhuan.perfmodule</string>
+			<key>detail</key>
+			<string>PSListItemsController</string>
+			<key>validValues</key>
+			<array>
+				<string>view</string>
+				<string>layer</string>
+			</array>
+			<key>validTitles</key>
+			<array>
+				<string>View (mais seguro)</string>
+				<string>Layer</string>
+			</array>
+			<key>PostNotification</key>
+			<string>com.rhuan.perfmodule/changed</string>
+		</dict>
+		<dict>
+			<key>cell</key>
+			<string>PSGroupCell</string>
+			<key>label</key>
+			<string>Instalador (experimental)</string>
+			<key>footerText</key>
+			<string>Faz o instalador do iOS aceitar apps que exigem uma versão mais nova. Depois de mudar, faça Reboot Userspace pelo Dopamine. Use junto com o AppStore Troller.</string>
+		</dict>
+		<dict>
+			<key>cell</key>
+			<string>PSSwitchCell</string>
+			<key>label</key>
+			<string>Burlar versão mínima</string>
+			<key>key</key>
+			<string>installd</string>
+			<key>default</key>
+			<false/>
+			<key>defaults</key>
+			<string>com.rhuan.perfmodule</string>
+			<key>PostNotification</key>
+			<string>com.rhuan.perfmodule/changed</string>
+		</dict>
+		<dict>
+			<key>cell</key>
+			<string>PSEditTextCell</string>
+			<key>label</key>
+			<string>iOS falso</string>
+			<key>key</key>
+			<string>ios_falso</string>
+			<key>default</key>
+			<string>18.0</string>
+			<key>placeholder</key>
+			<string>18.0</string>
+			<key>defaults</key>
+			<string>com.rhuan.perfmodule</string>
+			<key>PostNotification</key>
+			<string>com.rhuan.perfmodule/changed</string>
+		</dict>
+		<dict>
+			<key>cell</key>
+			<string>PSGroupCell</string>
+			<key>label</key>
+			<string>Segurança</string>
+			<key>footerText</key>
+			<string>Se um jogo falhar 3 aberturas seguidas, o upscaler se desliga sozinho só para ele. Para religar, crie REATIVAR.txt na pasta PerfModule-Logs (Arquivos). Para desligar tudo de uma vez, crie DESATIVAR.txt.</string>
+		</dict>
+	</array>
+</dict>
+</plist>
