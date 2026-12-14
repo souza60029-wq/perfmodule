@@ -42,7 +42,7 @@
 			<key>label</key>
 			<string>Resolução</string>
 			<key>footerText</key>
-			<string>100% é a resolução nativa. 75% costuma dar um bom ganho de FPS. Se um jogo ficar com tela preta ou imagem quebrada, tente o modo Layer ou suba a escala.</string>
+			<string>100% é a resolução nativa. 75% costuma dar um bom ganho de FPS. Se o jogo ficar com imagem cortada, tela preta ou o toque errar de lugar, troque o Modo (Screen é o mais compatível) ou suba a escala.</string>
 		</dict>
 		<dict>
 			<key>cell</key>
@@ -70,19 +70,21 @@
 			<key>key</key>
 			<string>modo</string>
 			<key>default</key>
-			<string>view</string>
+			<string>screen</string>
 			<key>defaults</key>
 			<string>com.rhuan.perfmodule</string>
 			<key>detail</key>
 			<string>PSListItemsController</string>
 			<key>validValues</key>
 			<array>
+				<string>screen</string>
 				<string>view</string>
 				<string>layer</string>
 			</array>
 			<key>validTitles</key>
 			<array>
-				<string>View (mais seguro)</string>
+				<string>Screen (mais compatível)</string>
+				<string>View</string>
 				<string>Layer</string>
 			</array>
 			<key>PostNotification</key>

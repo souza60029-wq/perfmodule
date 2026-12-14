@@ -22,7 +22,7 @@
 #include <sys/types.h>
 #include <CoreFoundation/CoreFoundation.h>
 
-#define VERSAO "0.1.0"
+#define VERSAO "0.3.1"
 #define MAXAPPS 16
 #define FILTRO "/var/jb/Library/MobileSubstrate/DynamicLibraries/PerfUpscale.plist"
 #define ESTADO_DIR "/var/jb/var/mobile/Library/PerfModule"
@@ -46,6 +46,8 @@ static int g_napps = 0;
 static char g_cont[MAXAPPS][512];
 static int g_off = 0;
 static int g_installd = 0;
+static int g_scan_abriu = 0, g_scan_dirs = 0, g_scan_ok = 0;
+static char g_near[MAXAPPS][200];
 static time_t g_prefs_mtime = 0;
 static char g_ios[32] = "18.0";
 static time_t g_cfg_mtime = 0, g_last_scan = 0, g_last_apps = 0;
@@ -223,8 +225,8 @@ static void escrever_config_padrao(const char *path) {
           "#\n"
           "# ativo: sim ou nao\n"
           "ativo=sim\n"
-          "# modo: view (padrao, mais seguro) ou layer\n"
-          "modo=view\n"
+          "# modo: screen (padrao, mais compativel), view ou layer\n"
+          "modo=screen\n"
           "# escala da resolucao: 0.5 a 1.0 (0.75 = 75% da resolucao)\n"
           "escala=0.75\n"
           "# apps: bundle ids separados por virgula (veja apps_instalados.txt). Maximo 16.\n"
@@ -373,9 +375,12 @@ static int gerar_config_de_prefs(int forcar) {
     int inst = dict_bool(d, "installd", 0);
     double esc = dict_num(d, "escala", 0.75);
     if (esc < 0.5 || esc > 1.0) esc = 0.75;
-    char modo[16] = "view", ios[32] = "18.0", manual[1024] = "";
+    char modo[16] = "screen", ios[32] = "18.0", manual[1024] = "";
     char tmp[32] = "";
-    if (dict_str(d, "modo", tmp, sizeof tmp) && strcmp(tmp, "layer") == 0) snprintf(modo, sizeof modo, "layer");
+    if (dict_str(d, "modo", tmp, sizeof tmp)) {
+        if (strcmp(tmp, "layer") == 0) snprintf(modo, sizeof modo, "layer");
+        else if (strcmp(tmp, "view") == 0) snprintf(modo, sizeof modo, "view");
+    }
     if (dict_str(d, "ios_falso", tmp, sizeof tmp)) {
         int ok = (strlen(tmp) >= 2 && strlen(tmp) <= 12);
         for (const char *c = tmp; *c && ok; c++)
@@ -482,25 +487,37 @@ static void coletar_log_install(void) {
 
 // ---------- containers dos apps ----------
 static void achar_containers(void) {
-    for (int i = 0; i < MAXAPPS; i++) g_cont[i][0] = 0;
+    for (int i = 0; i < MAXAPPS; i++) { g_cont[i][0] = 0; g_near[i][0] = 0; }
+    g_scan_abriu = 0; g_scan_dirs = 0; g_scan_ok = 0;
     const char *base = "/var/mobile/Containers/Data/Application";
     DIR *d = opendir(base);
+    g_last_scan = time(NULL);
     if (!d) return;
+    g_scan_abriu = 1;
     struct dirent *e;
     while ((e = readdir(d))) {
         if (e->d_name[0] == '.') continue;
+        g_scan_dirs++;
         char meta[700];
         snprintf(meta, sizeof meta, "%s/%s/.com.apple.mobile_container_manager.metadata.plist", base, e->d_name);
         CFDictionaryRef p = read_plist(meta);
         if (!p) continue;
+        g_scan_ok++;
         char id[200] = "";
         dict_str(p, "MCMMetadataIdentifier", id, sizeof id);
         CFRelease(p);
-        for (int i = 0; i < g_napps; i++)
-            if (strcmp(id, g_apps[i]) == 0) snprintf(g_cont[i], sizeof g_cont[i], "%s/%s", base, e->d_name);
+        for (int i = 0; i < g_napps; i++) {
+            if (strcmp(id, g_apps[i]) == 0) {
+                snprintf(g_cont[i], sizeof g_cont[i], "%s/%s", base, e->d_name);
+                continue;
+            }
+            // pista para diagnostico: ids de container parecidos com o do app
+            const char *last = strrchr(g_apps[i], '.');
+            if (last && strlen(last + 1) >= 4 && id[0] && !g_near[i][0] && strcasestr(id, last + 1))
+                snprintf(g_near[i], sizeof g_near[i], "%s", id);
+        }
     }
     closedir(d);
-    g_last_scan = time(NULL);
 }
 
 static int dir_existe(const char *p) {
@@ -588,7 +605,11 @@ static void escrever_estado_txt(void) {
     fprintf(f, "apps na lista: %d\n\n", g_napps);
     for (int i = 0; i < g_napps; i++) {
         fprintf(f, "- %s\n", g_apps[i]);
-        if (!g_cont[i][0]) { fputs("    container: nao encontrado (abra o app uma vez)\n", f); continue; }
+        if (!g_cont[i][0]) {
+            fprintf(f, "    container: nao encontrado | pasta de containers aberta: %s | pastas: %d | metadados lidos: %d%s%s\n",
+                    g_scan_abriu ? "sim" : "NAO", g_scan_dirs, g_scan_ok, g_near[i][0] ? " | id parecido: " : "", g_near[i]);
+            continue;
+        }
         char gp[900];
         snprintf(gp, sizeof gp, "%s/Library/Caches/PerfModule/guard.txt", g_cont[i]);
         FILE *g = fopen(gp, "r");
