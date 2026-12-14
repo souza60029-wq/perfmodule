@@ -1,0 +1,5 @@
+#!/bin/sh
+LC=/var/jb/usr/bin/launchctl
+[ -x "$LC" ] || LC=launchctl
+"$LC" unload /var/jb/Library/LaunchDaemons/com.rhuan.pmhelper.plist 2>/dev/null || true
+exit 0

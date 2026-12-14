@@ -1,0 +1,32 @@
+name: Build PerfModule
+
+on:
+  push:
+    branches: [ main, master ]
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: macos-14
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Dependencias
+        run: brew install ldid dpkg xz
+
+      - name: Theos
+        run: |
+          git clone --recursive --depth 1 https://github.com/theos/theos.git "$HOME/theos"
+          echo "THEOS=$HOME/theos" >> "$GITHUB_ENV"
+
+      - name: Permissoes dos scripts
+        run: chmod 755 layout/DEBIAN/postinst layout/DEBIAN/prerm
+
+      - name: Compilar
+        run: make package FINALPACKAGE=1
+
+      - name: Enviar .deb
+        uses: actions/upload-artifact@v4
+        with:
+          name: perfmodule-deb
+          path: packages/*.deb

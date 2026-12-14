@@ -1,0 +1,9 @@
+#!/bin/sh
+chmod 755 /var/jb/usr/local/libexec/pmhelper 2>/dev/null
+chown root:wheel /var/jb/Library/LaunchDaemons/com.rhuan.pmhelper.plist 2>/dev/null
+chmod 644 /var/jb/Library/LaunchDaemons/com.rhuan.pmhelper.plist 2>/dev/null
+LC=/var/jb/usr/bin/launchctl
+[ -x "$LC" ] || LC=launchctl
+"$LC" unload /var/jb/Library/LaunchDaemons/com.rhuan.pmhelper.plist 2>/dev/null
+"$LC" load -w /var/jb/Library/LaunchDaemons/com.rhuan.pmhelper.plist 2>/dev/null || true
+exit 0
