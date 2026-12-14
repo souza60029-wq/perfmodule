@@ -22,12 +22,13 @@ jobs:
           git -C "$HOME/theos-sdks" sparse-checkout set iPhoneOS16.5.sdk
           mkdir -p "$HOME/theos/sdks"
           cp -R "$HOME/theos-sdks/iPhoneOS16.5.sdk" "$HOME/theos/sdks/"
+          test -f "$HOME/theos/sdks/iPhoneOS16.5.sdk/System/Library/PrivateFrameworks/Preferences.framework/Preferences.tbd"
 
       - name: Permissoes dos scripts
         run: chmod 755 layout/DEBIAN/postinst layout/DEBIAN/prerm
 
       - name: Compilar
-        run: make package FINALPACKAGE=1 SDKVERSION=16.5
+        run: make package FINALPACKAGE=1 TARGET=iphone:clang:16.5:15.0
 
       - name: Enviar .deb
         uses: actions/upload-artifact@v4
