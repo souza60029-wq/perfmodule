@@ -45,22 +45,49 @@ static void IL(const char *fmt, ...) {
 static CFTypeRef (*orig_MGCopyAnswer)(CFStringRef);
 static CFTypeRef (*orig_MGCopyAnswerWithError)(CFStringRef, CFDictionaryRef, int *);
 static CFDictionaryRef (*orig_SVD)(void);
-static atomic_int gMGLogs = 0;
+static char gSeen[256][96];
+static int gNSeen = 0;
+static atomic_flag gSeenLock = ATOMIC_FLAG_INIT;
 
-static int is_version_key(CFStringRef key, const char *via) {
+// registra cada chave DISTINTA pedida ao MobileGestalt, com o valor real que o iOS devolveu
+// (NULL ou false em capacidades do aparelho ajuda a achar por que o app nao instala/abre)
+static void log_mg(CFStringRef key, CFTypeRef r, const char *via) {
+    if (!key) return;
+    char b[96];
+    if (!CFStringGetCString(key, b, sizeof b, kCFStringEncodingUTF8)) return;
+    while (atomic_flag_test_and_set(&gSeenLock)) {}
+    int novo = 1;
+    for (int i = 0; i < gNSeen; i++)
+        if (strcmp(gSeen[i], b) == 0) { novo = 0; break; }
+    if (novo && gNSeen < 256) snprintf(gSeen[gNSeen++], sizeof gSeen[0], "%s", b);
+    else novo = 0;
+    atomic_flag_clear(&gSeenLock);
+    if (!novo) return;
+    char val[64] = "NULL";
+    if (r) {
+        CFTypeID t = CFGetTypeID(r);
+        if (t == CFBooleanGetTypeID()) snprintf(val, sizeof val, "%s", CFBooleanGetValue((CFBooleanRef)r) ? "true" : "false");
+        else if (t == CFStringGetTypeID()) CFStringGetCString((CFStringRef)r, val, sizeof val, kCFStringEncodingUTF8);
+        else if (t == CFNumberGetTypeID()) {
+            long long x = 0;
+            CFNumberGetValue((CFNumberRef)r, kCFNumberSInt64Type, &x);
+            snprintf(val, sizeof val, "%lld", x);
+        } else snprintf(val, sizeof val, "(tipo %lu)", (unsigned long)t);
+    }
+    IL("%s chave=%s -> %s", via, b, val);
+}
+
+static int is_version_key(CFStringRef key) {
     if (!key) return 0;
     char b[96];
     if (!CFStringGetCString(key, b, sizeof b, kCFStringEncodingUTF8)) return 0;
-    int hit = (strcmp(b, "ProductVersion") == 0) || (strcmp(b, "qNNddlUK+B/YlooNoymwgg") == 0);
-    if (hit || atomic_load(&gMGLogs) < 40) {
-        if (atomic_fetch_add(&gMGLogs, 1) < 60) IL("%s chave=%s%s", via, b, hit ? " [VERSAO -> falsa]" : "");
-    }
-    return hit;
+    return (strcmp(b, "ProductVersion") == 0) || (strcmp(b, "qNNddlUK+B/YlooNoymwgg") == 0);
 }
 
 static CFTypeRef new_MGCopyAnswer(CFStringRef key) {
     CFTypeRef r = orig_MGCopyAnswer(key);
-    if (is_version_key(key, "MGCopyAnswer")) {
+    log_mg(key, r, "MGCopyAnswer");
+    if (is_version_key(key)) {
         if (r) CFRelease(r);
         return CFStringCreateWithCString(NULL, gVer.UTF8String, kCFStringEncodingUTF8);
     }
@@ -69,7 +96,8 @@ static CFTypeRef new_MGCopyAnswer(CFStringRef key) {
 
 static CFTypeRef new_MGCopyAnswerWithError(CFStringRef key, CFDictionaryRef opts, int *err) {
     CFTypeRef r = orig_MGCopyAnswerWithError(key, opts, err);
-    if (is_version_key(key, "MGCopyAnswerWithError")) {
+    log_mg(key, r, "MGCopyAnswerWithError");
+    if (is_version_key(key)) {
         if (r) CFRelease(r);
         if (err) *err = 0;
         return CFStringCreateWithCString(NULL, gVer.UTF8String, kCFStringEncodingUTF8);
@@ -158,6 +186,6 @@ static void hook_sym(const char *name, void *replacement, void **orig, int *ok) 
         hook_sym("MGCopyAnswer", (void *)new_MGCopyAnswer, (void **)&orig_MGCopyAnswer, &ok1);
         hook_sym("MGCopyAnswerWithError", (void *)new_MGCopyAnswerWithError, (void **)&orig_MGCopyAnswerWithError, &ok2);
         hook_sym("_CFCopySystemVersionDictionary", (void *)new_SVD, (void **)&orig_SVD, &ok3);
-        IL("PerfInstall v0.2.0 ativo no installd | versao falsa=%s | ganchos: MG=%d MGErr=%d SVD=%d", gVer.UTF8String, ok1, ok2, ok3);
+        IL("PerfInstall v0.3.2 ativo no installd | versao falsa=%s | ganchos: MG=%d MGErr=%d SVD=%d", gVer.UTF8String, ok1, ok2, ok3);
     }
 }

@@ -22,7 +22,7 @@
 #include <sys/types.h>
 #include <CoreFoundation/CoreFoundation.h>
 
-#define VERSAO "0.3.1"
+#define VERSAO "0.3.2"
 #define MAXAPPS 16
 #define FILTRO "/var/jb/Library/MobileSubstrate/DynamicLibraries/PerfUpscale.plist"
 #define ESTADO_DIR "/var/jb/var/mobile/Library/PerfModule"
@@ -485,6 +485,46 @@ static void coletar_log_install(void) {
     copy_if_newer(INSTALL_LOG, dst);
 }
 
+// logs do instalador do iOS (erros de instalacao) e crashes dos servicos de instalacao
+static int g_inst_copias = 0;
+static void coletar_logs_instalacao(void) {
+    char dd[640];
+    snprintf(dd, sizeof dd, "%s/instalacao", g_out);
+    int criada = 0;
+    const char *dirs[] = { "/var/installd/Library/Logs/MobileInstallation", "/var/mobile/Library/Logs/MobileInstallation", NULL };
+    for (int k = 0; dirs[k]; k++) {
+        DIR *d = opendir(dirs[k]);
+        if (!d) continue;
+        struct dirent *e;
+        while ((e = readdir(d))) {
+            if (strncmp(e->d_name, "mobile_installation.log", 23) != 0) continue;
+            if (!criada) { mkdir(dd, 0755); own(dd); criada = 1; }
+            char src[800], dst2[900];
+            snprintf(src, sizeof src, "%s/%s", dirs[k], e->d_name);
+            snprintf(dst2, sizeof dst2, "%s/%d-%s", dd, k, e->d_name);
+            copy_if_newer(src, dst2);
+        }
+        closedir(d);
+    }
+    const char *cr = "/var/mobile/Library/Logs/CrashReporter";
+    DIR *d = opendir(cr);
+    if (!d) return;
+    struct dirent *e;
+    while ((e = readdir(d)) && g_inst_copias < 30) {
+        const char *n = e->d_name;
+        if (strncmp(n, "installd", 8) && strncmp(n, "appstored", 9) && strncmp(n, "itunesstored", 12) && strncmp(n, "containermanagerd", 17))
+            continue;
+        if (!strstr(n, ".ips")) continue;
+        if (!criada) { mkdir(dd, 0755); own(dd); criada = 1; }
+        char src[800], dst2[900];
+        snprintf(src, sizeof src, "%s/%s", cr, n);
+        snprintf(dst2, sizeof dst2, "%s/%s", dd, n);
+        if (access(dst2, F_OK) == 0) continue;
+        if (copy_file(src, dst2, 2 * 1024 * 1024) == 0) g_inst_copias++;
+    }
+    closedir(d);
+}
+
 // ---------- containers dos apps ----------
 static void achar_containers(void) {
     for (int i = 0; i < MAXAPPS; i++) { g_cont[i][0] = 0; g_near[i][0] = 0; }
@@ -681,6 +721,7 @@ int main(void) {
         }
         coletar_logs();
         coletar_log_install();
+        coletar_logs_instalacao();
         escrever_estado_txt();
         if (difftime(agora, g_last_apps) >= APPS_A_CADA_S) {
             listar_apps();
