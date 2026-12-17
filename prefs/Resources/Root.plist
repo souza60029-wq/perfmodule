@@ -132,6 +132,52 @@
 			<key>cell</key>
 			<string>PSGroupCell</string>
 			<key>label</key>
+			<string>Modo Bateria (experimento)</string>
+			<key>footerText</key>
+			<string>Desliga serviços do iOS que mais gastaram CPU com a tela apagada nos seus logs: duetexpertd, spotlightknowledged, mediaanalysisd e PerfPowerServicesSignpostReader. Sugestões da Siri, Spotlight e análise de fotos podem parar. Reiniciar o iPhone desfaz tudo. O resultado fica em experimentos.log.</string>
+		</dict>
+		<dict>
+			<key>cell</key>
+			<string>PSSwitchCell</string>
+			<key>label</key>
+			<string>Desligar serviços pesados</string>
+			<key>key</key>
+			<string>bateria</string>
+			<key>default</key>
+			<false/>
+			<key>defaults</key>
+			<string>com.rhuan.perfmodule</string>
+			<key>PostNotification</key>
+			<string>com.rhuan.perfmodule/changed</string>
+		</dict>
+		<dict>
+			<key>cell</key>
+			<string>PSGroupCell</string>
+			<key>label</key>
+			<string>Multitarefa (experimento)</string>
+			<key>footerText</key>
+			<string>Nomes dos apps como aparecem em processos.csv, separados por vírgula (ex.: WhatsApp, Discord). O serviço tenta subir a prioridade deles no jetsam para serem os últimos a morrer. Se o iOS negar, o motivo fica em experimentos.log.</string>
+		</dict>
+		<dict>
+			<key>cell</key>
+			<string>PSEditTextCell</string>
+			<key>label</key>
+			<string>Apps fixados</string>
+			<key>key</key>
+			<string>fixar</string>
+			<key>default</key>
+			<string></string>
+			<key>placeholder</key>
+			<string>WhatsApp, Discord</string>
+			<key>defaults</key>
+			<string>com.rhuan.perfmodule</string>
+			<key>PostNotification</key>
+			<string>com.rhuan.perfmodule/changed</string>
+		</dict>
+		<dict>
+			<key>cell</key>
+			<string>PSGroupCell</string>
+			<key>label</key>
 			<string>Segurança</string>
 			<key>footerText</key>
 			<string>Se um jogo falhar 3 aberturas seguidas, o upscaler se desliga sozinho só para ele. Para religar, crie REATIVAR.txt na pasta PerfModule-Logs (Arquivos). Para desligar tudo de uma vez, crie DESATIVAR.txt.</string>

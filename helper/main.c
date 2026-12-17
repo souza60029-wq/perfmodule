@@ -20,9 +20,14 @@
 #include <sys/select.h>
 #include <notify.h>
 #include <sys/types.h>
+#include <sys/sysctl.h>
+#include <sys/wait.h>
+#include <spawn.h>
+#include <stdarg.h>
+#include <dlfcn.h>
 #include <CoreFoundation/CoreFoundation.h>
 
-#define VERSAO "0.3.2"
+#define VERSAO "0.4.0"
 #define MAXAPPS 16
 #define FILTRO "/var/jb/Library/MobileSubstrate/DynamicLibraries/PerfUpscale.plist"
 #define ESTADO_DIR "/var/jb/var/mobile/Library/PerfModule"
@@ -46,6 +51,8 @@ static int g_napps = 0;
 static char g_cont[MAXAPPS][512];
 static int g_off = 0;
 static int g_installd = 0;
+static int g_bateria = 0;
+static char g_fixar[256] = "";
 static int g_scan_abriu = 0, g_scan_dirs = 0, g_scan_ok = 0;
 static char g_near[MAXAPPS][200];
 static time_t g_prefs_mtime = 0;
@@ -235,7 +242,11 @@ static void escrever_config_padrao(const char *path) {
           "# Depois de mudar, faca Reboot Userspace pelo Dopamine.\n"
           "installd=nao\n"
           "# ios_falso: versao que o instalador vai enxergar (use a que o app exige)\n"
-          "ios_falso=18.0\n", f);
+          "ios_falso=18.0\n"
+          "# bateria: sim ou nao (EXPERIMENTO). Desliga servicos do iOS que mais gastaram CPU com a tela apagada.\n"
+          "bateria=nao\n"
+          "# fixar: nomes de apps (como aparecem em processos.csv), separados por virgula (EXPERIMENTO).\n"
+          "fixar=\n", f);
     fclose(f);
     own(path);
 }
@@ -259,12 +270,30 @@ static void garantir_chaves_novas(const char *path) {
     fclose(f);
 }
 
+static void garantir_chaves_experimentos(const char *path) {
+    FILE *f = fopen(path, "r");
+    if (!f) return;
+    char buf[8192];
+    size_t n = fread(buf, 1, sizeof buf - 1, f);
+    fclose(f);
+    buf[n] = 0;
+    if (strstr(buf, "bateria=")) return;
+    f = fopen(path, "a");
+    if (!f) return;
+    fputs("\n# bateria: sim ou nao (EXPERIMENTO). Desliga servicos do iOS que mais gastaram CPU com a tela apagada.\n"
+          "bateria=nao\n"
+          "# fixar: nomes de apps (como aparecem em processos.csv), separados por virgula (EXPERIMENTO).\n"
+          "fixar=\n", f);
+    fclose(f);
+}
+
 // devolve 1 se a config mudou (ou foi lida pela primeira vez)
 static int ler_config(int forcar) {
     char path[640];
     snprintf(path, sizeof path, "%s/config.txt", g_out);
     if (access(path, F_OK) != 0) escrever_config_padrao(path);
     garantir_chaves_novas(path);
+    garantir_chaves_experimentos(path);
     struct stat st;
     if (stat(path, &st) != 0) return 0;
     if (!forcar && st.st_mtime == g_cfg_mtime) return 0;
@@ -274,6 +303,8 @@ static int ler_config(int forcar) {
     if (!f) return 0;
     g_napps = 0;
     g_installd = 0;
+    g_bateria = 0;
+    g_fixar[0] = 0;
     snprintf(g_ios, sizeof g_ios, "18.0");
     char line[2048];
     while (fgets(line, sizeof line, f)) {
@@ -294,6 +325,10 @@ static int ler_config(int forcar) {
             for (char *tok = strtok_r(val, ",; ", &save); tok && g_napps < MAXAPPS; tok = strtok_r(NULL, ",; ", &save)) {
                 if (id_valido(tok)) snprintf(g_apps[g_napps++], sizeof g_apps[0], "%s", tok);
             }
+        } else if (strcmp(key, "bateria") == 0) {
+            g_bateria = (val[0] == 's' || val[0] == 'S' || val[0] == '1');
+        } else if (strcmp(key, "fixar") == 0) {
+            snprintf(g_fixar, sizeof g_fixar, "%s", val);
         } else if (strcmp(key, "installd") == 0) {
             g_installd = (val[0] == 's' || val[0] == 'S' || val[0] == '1');
         } else if (strcmp(key, "ios_falso") == 0) {
@@ -388,6 +423,10 @@ static int gerar_config_de_prefs(int forcar) {
         if (ok) snprintf(ios, sizeof ios, "%s", tmp);
     }
     dict_str(d, "app_manual", manual, sizeof manual);
+    int bat = dict_bool(d, "bateria", 0);
+    char fixar[256] = "";
+    dict_str(d, "fixar", fixar, sizeof fixar);
+    for (char *c = fixar; *c; c++) if (*c == '\n' || *c == '\r') *c = ' ';
 
     AppAcc acc;
     memset(&acc, 0, sizeof acc);
@@ -413,6 +452,8 @@ static int gerar_config_de_prefs(int forcar) {
     fputc('\n', f);
     fprintf(f, "installd=%s\n", inst ? "sim" : "nao");
     fprintf(f, "ios_falso=%s\n", ios);
+    fprintf(f, "bateria=%s\n", bat ? "sim" : "nao");
+    fprintf(f, "fixar=%s\n", fixar);
     fclose(f);
     return 1;
 }
@@ -523,6 +564,241 @@ static void coletar_logs_instalacao(void) {
         if (copy_file(src, dst2, 2 * 1024 * 1024) == 0) g_inst_copias++;
     }
     closedir(d);
+}
+
+// ---------- experimentos: modo bateria e fixar apps ----------
+extern char **environ;
+#define EXP_LOG "experimentos.log"
+#define BAT_STATE ESTADO_DIR "/bateria.state"
+#define MAXALVOS 8
+
+static const char *ALVOS_BATERIA[] = { "duetexpertd", "spotlightknowledged", "mediaanalysisd-service", "PerfPowerServicesSignpostReader", NULL };
+static char g_bat_labels[MAXALVOS][160];
+static int g_bat_nlabels = 0;
+
+static void xlog(const char *fmt, ...) {
+    char p[640];
+    snprintf(p, sizeof p, "%s/%s", g_out, EXP_LOG);
+    struct stat st;
+    if (stat(p, &st) == 0 && st.st_size > 256 * 1024) unlink(p);
+    FILE *f = fopen(p, "a");
+    if (!f) return;
+    own(p);
+    char ts[32];
+    fmt_time(time(NULL), ts, sizeof ts);
+    fprintf(f, "%s ", ts);
+    va_list ap;
+    va_start(ap, fmt);
+    vfprintf(f, fmt, ap);
+    va_end(ap);
+    fputc('\n', f);
+    fclose(f);
+}
+
+typedef struct { int pid; char name[80]; } PInfo;
+
+static int listar_pids(PInfo *out, int max) {
+    static int (*f_pidpath)(int, void *, uint32_t) = NULL;
+    if (!f_pidpath) f_pidpath = (int (*)(int, void *, uint32_t))dlsym(RTLD_DEFAULT, "proc_pidpath");
+    int mib[4] = { CTL_KERN, KERN_PROC, KERN_PROC_ALL, 0 };
+    size_t sz = 0;
+    if (sysctl(mib, 3, NULL, &sz, NULL, 0) < 0) return 0;
+    sz += sz / 8 + 16 * sizeof(struct kinfo_proc);
+    struct kinfo_proc *kp = malloc(sz);
+    if (!kp) return 0;
+    if (sysctl(mib, 3, kp, &sz, NULL, 0) < 0) { free(kp); return 0; }
+    int n = (int)(sz / sizeof(struct kinfo_proc)), c = 0;
+    for (int i = 0; i < n && c < max; i++) {
+        int pid = kp[i].kp_proc.p_pid;
+        if (pid <= 0) continue;
+        char path[1024];
+        path[0] = 0;
+        if (f_pidpath) f_pidpath(pid, path, sizeof path);
+        const char *nm = path[0] ? strrchr(path, '/') : NULL;
+        nm = nm ? nm + 1 : kp[i].kp_proc.p_comm;
+        out[c].pid = pid;
+        snprintf(out[c].name, sizeof out[c].name, "%s", nm);
+        c++;
+    }
+    free(kp);
+    return c;
+}
+
+// roda um programa com saida num arquivo; devolve o codigo de saida (ou negativo em erro/tempo esgotado)
+static int run_cmd(const char *path, char *const argv[], const char *outfile) {
+    posix_spawn_file_actions_t fa;
+    posix_spawn_file_actions_init(&fa);
+    posix_spawn_file_actions_addopen(&fa, 1, outfile, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+    posix_spawn_file_actions_adddup2(&fa, 1, 2);
+    pid_t pid;
+    int rc = posix_spawn(&pid, path, &fa, NULL, argv, environ);
+    posix_spawn_file_actions_destroy(&fa);
+    if (rc != 0) return -1000 - rc;
+    int st = 0;
+    for (int i = 0; i < 160; i++) {   // ate ~8 s
+        pid_t r = waitpid(pid, &st, WNOHANG);
+        if (r == pid) return WIFEXITED(st) ? WEXITSTATUS(st) : -2;
+        usleep(50000);
+    }
+    kill(pid, SIGKILL);
+    waitpid(pid, &st, 0);
+    return -3;
+}
+
+static const char *launchctl_path(void) {
+    if (access("/var/jb/usr/bin/launchctl", X_OK) == 0) return "/var/jb/usr/bin/launchctl";
+    if (access("/bin/launchctl", X_OK) == 0) return "/bin/launchctl";
+    return "launchctl";
+}
+
+static void primeira_linha(const char *file, char *out, size_t n) {
+    out[0] = 0;
+    FILE *f = fopen(file, "r");
+    if (!f) return;
+    if (fgets(out, (int)n, f)) out[strcspn(out, "\r\n")] = 0;
+    fclose(f);
+}
+
+static void bat_salvar(void) {
+    mkdir_p(ESTADO_DIR);
+    FILE *f = fopen(BAT_STATE, "w");
+    if (!f) return;
+    for (int i = 0; i < g_bat_nlabels; i++) fprintf(f, "%s\n", g_bat_labels[i]);
+    fclose(f);
+}
+
+static void bat_carregar(void) {
+    g_bat_nlabels = 0;
+    FILE *f = fopen(BAT_STATE, "r");
+    if (!f) return;
+    char l[200];
+    while (fgets(l, sizeof l, f) && g_bat_nlabels < MAXALVOS) {
+        l[strcspn(l, "\r\n")] = 0;
+        if (l[0]) snprintf(g_bat_labels[g_bat_nlabels++], sizeof g_bat_labels[0], "%s", l);
+    }
+    fclose(f);
+}
+
+static void bat_restaurar(void) {
+    for (int i = 0; i < g_bat_nlabels; i++) {
+        char plist[300], out[300] = "";
+        snprintf(plist, sizeof plist, "/System/Library/LaunchDaemons/%s.plist", g_bat_labels[i]);
+        char *argv[] = { (char *)"launchctl", (char *)"bootstrap", (char *)"system", plist, NULL };
+        int rc = run_cmd(launchctl_path(), argv, "/var/tmp/pm-launchctl.out");
+        primeira_linha("/var/tmp/pm-launchctl.out", out, sizeof out);
+        xlog("BATERIA religar %s -> codigo %d %s", g_bat_labels[i], rc, out);
+    }
+    g_bat_nlabels = 0;
+    unlink(BAT_STATE);
+}
+
+static void aplicar_bateria(void) {
+    static int carregado = 0;
+    if (!carregado) { bat_carregar(); carregado = 1; }
+    int ligado = g_bateria && !g_off;
+    if (!ligado) {
+        if (g_bat_nlabels) bat_restaurar();
+        return;
+    }
+    PInfo ps[600];
+    int np = listar_pids(ps, 600);
+    int achou = 0;
+    for (int a = 0; ALVOS_BATERIA[a]; a++)
+        for (int i = 0; i < np; i++)
+            if (strcmp(ps[i].name, ALVOS_BATERIA[a]) == 0) achou = 1;
+    if (!achou) return;
+
+    char *argv[] = { (char *)"launchctl", (char *)"list", NULL };
+    int rc = run_cmd(launchctl_path(), argv, "/var/tmp/pm-launchctl.out");
+    if (rc != 0) { xlog("BATERIA launchctl list falhou (codigo %d)", rc); return; }
+    FILE *f = fopen("/var/tmp/pm-launchctl.out", "r");
+    if (!f) return;
+    char line[512];
+    while (fgets(line, sizeof line, f)) {
+        int pid = 0, st = 0;
+        char label[300];
+        if (sscanf(line, "%d %d %299s", &pid, &st, label) != 3) continue;
+        for (int a = 0; ALVOS_BATERIA[a]; a++) {
+            int casa = 0;
+            for (int i = 0; i < np; i++)
+                if (ps[i].pid == pid && strcmp(ps[i].name, ALVOS_BATERIA[a]) == 0) casa = 1;
+            if (!casa) continue;
+            if (g_bat_nlabels >= MAXALVOS) break;
+            char spec[340], out[300] = "";
+            snprintf(spec, sizeof spec, "system/%s", label);
+            char *argv2[] = { (char *)"launchctl", (char *)"bootout", spec, NULL };
+            int rc2 = run_cmd(launchctl_path(), argv2, "/var/tmp/pm-launchctl.out");
+            primeira_linha("/var/tmp/pm-launchctl.out", out, sizeof out);
+            xlog("BATERIA desligar %s (processo %s, pid %d) -> codigo %d %s", label, ALVOS_BATERIA[a], pid, rc2, out);
+            if (rc2 == 0) {
+                snprintf(g_bat_labels[g_bat_nlabels++], sizeof g_bat_labels[0], "%s", label);
+                bat_salvar();
+            }
+        }
+    }
+    fclose(f);
+}
+
+// fixar apps: sobe a prioridade no jetsam para o app ser um dos ultimos a morrer
+#define MEMORYSTATUS_CMD_SET_PRIORITY_PROPERTIES 2
+#define PRIORIDADE_FIXA 9
+typedef struct { int32_t priority; uint64_t user_data; } pm_prio_props_t;
+
+static int g_fix_falhas = 0, g_fix_ok = 0;
+static int g_fix_logados[64];
+static int g_fix_nlog = 0;
+
+static int ja_logado(int pid) {
+    for (int i = 0; i < g_fix_nlog; i++)
+        if (g_fix_logados[i] == pid) return 1;
+    return 0;
+}
+
+static int aplicar_fixar(void) {   // devolve 1 se ha trabalho a repetir em intervalos curtos
+    if (g_off || !g_fixar[0] || g_fix_falhas >= 6) return 0;
+    static int (*mc)(uint32_t, int32_t, uint32_t, void *, size_t) = NULL;
+    if (!mc) mc = (int (*)(uint32_t, int32_t, uint32_t, void *, size_t))dlsym(RTLD_DEFAULT, "memorystatus_control");
+    if (!mc) {
+        xlog("FIXAR memorystatus_control nao encontrada");
+        g_fix_falhas = 99;
+        return 0;
+    }
+    char lista[256];
+    snprintf(lista, sizeof lista, "%s", g_fixar);
+    char *nomes[16];
+    int nn = 0;
+    char *save = NULL;
+    for (char *t = strtok_r(lista, ",;", &save); t && nn < 16; t = strtok_r(NULL, ",;", &save)) {
+        while (*t == ' ') t++;
+        char *e = t + strlen(t);
+        while (e > t && e[-1] == ' ') *--e = 0;
+        if (*t) nomes[nn++] = t;
+    }
+    if (!nn) return 0;
+    PInfo ps[600];
+    int np = listar_pids(ps, 600);
+    for (int i = 0; i < np; i++) {
+        int casa = 0;
+        for (int k = 0; k < nn; k++)
+            if (strcasestr(ps[i].name, nomes[k])) casa = 1;
+        if (!casa) continue;
+        pm_prio_props_t pp = { PRIORIDADE_FIXA, 0 };
+        errno = 0;
+        int r = mc(MEMORYSTATUS_CMD_SET_PRIORITY_PROPERTIES, ps[i].pid, 0, &pp, sizeof pp);
+        int er = errno;
+        if (r == 0) {
+            g_fix_ok++;
+            if (!ja_logado(ps[i].pid) && g_fix_nlog < 64) {
+                g_fix_logados[g_fix_nlog++] = ps[i].pid;
+                xlog("FIXAR %s (pid %d) -> prioridade %d aplicada", ps[i].name, ps[i].pid, PRIORIDADE_FIXA);
+            }
+        } else {
+            g_fix_falhas++;
+            xlog("FIXAR %s (pid %d) -> FALHOU (retorno %d, errno %d: %s)", ps[i].name, ps[i].pid, r, er, strerror(er));
+            if (g_fix_falhas >= 6) { xlog("FIXAR: desisti depois de 6 falhas (provavel falta de permissao)"); return 0; }
+        }
+    }
+    return 1;
 }
 
 // ---------- containers dos apps ----------
@@ -642,6 +918,8 @@ static void escrever_estado_txt(void) {
     fprintf(f, "PerfModule helper v%s | atualizado: %s\n", VERSAO, t);
     fprintf(f, "chave geral: %s\n", g_off ? "DESATIVADO (crie REATIVAR.txt para ligar)" : "ligado");
     fprintf(f, "installd: %s (ios_falso=%s)\n", (g_installd && !g_off) ? "LIGADO" : "desligado", g_ios);
+    fprintf(f, "bateria (experimento): %s | servicos desligados: %d\n", (g_bateria && !g_off) ? "LIGADO" : "desligado", g_bat_nlabels);
+    fprintf(f, "fixar (experimento): %s | aplicacoes ok: %d | falhas: %d\n", g_fixar[0] ? g_fixar : "(vazio)", g_fix_ok, g_fix_falhas);
     fprintf(f, "apps na lista: %d\n\n", g_napps);
     for (int i = 0; i < g_napps; i++) {
         fprintf(f, "- %s\n", g_apps[i]);
@@ -722,6 +1000,8 @@ int main(void) {
         coletar_logs();
         coletar_log_install();
         coletar_logs_instalacao();
+        aplicar_bateria();
+        int repetir = aplicar_fixar();
         escrever_estado_txt();
         if (difftime(agora, g_last_apps) >= APPS_A_CADA_S) {
             listar_apps();
@@ -733,14 +1013,14 @@ int main(void) {
                 fd_set rf;
                 FD_ZERO(&rf);
                 FD_SET(nfd, &rf);
-                struct timeval tv = { CICLO_S, 0 };
+                struct timeval tv = { repetir ? 20 : CICLO_S, 0 };
                 int r = select(nfd + 1, &rf, NULL, NULL, &tv);
                 if (r > 0) {
                     int t;
                     if (read(nfd, &t, sizeof t) > 0) sleep(2);   // da tempo do cfprefsd gravar o arquivo
                 }
             } else {
-                sleep(CICLO_S);
+                sleep(repetir ? 20 : CICLO_S);
             }
         }
     }
