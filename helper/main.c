@@ -27,7 +27,7 @@
 #include <dlfcn.h>
 #include <CoreFoundation/CoreFoundation.h>
 
-#define VERSAO "0.4.0"
+#define VERSAO "0.4.1"
 #define MAXAPPS 16
 #define FILTRO "/var/jb/Library/MobileSubstrate/DynamicLibraries/PerfUpscale.plist"
 #define ESTADO_DIR "/var/jb/var/mobile/Library/PerfModule"
@@ -53,7 +53,7 @@ static int g_off = 0;
 static int g_installd = 0;
 static int g_bateria = 0;
 static char g_fixar[256] = "";
-static int g_scan_abriu = 0, g_scan_dirs = 0, g_scan_ok = 0;
+static int g_scan_abriu = 0, g_scan_dirs = 0, g_scan_ok = 0, g_scan_errno = 0;
 static char g_near[MAXAPPS][200];
 static time_t g_prefs_mtime = 0;
 static char g_ios[32] = "18.0";
@@ -182,6 +182,8 @@ static void listar_apps(void) {
     FILE *out = open_out("apps_instalados.txt", "w");
     if (!out) return;
     fputs("bundle id | nome | executavel\n", out);
+    FILE *oe = open_out("extensoes_instaladas.txt", "w");
+    if (oe) fputs("id da extensao | app dono\n", oe);
     const char *base = "/var/containers/Bundle/Application";
     DIR *d = opendir(base);
     if (d) {
@@ -205,6 +207,27 @@ static void listar_apps(void) {
                 if (!dict_str(p, "CFBundleDisplayName", nome, sizeof nome)) dict_str(p, "CFBundleName", nome, sizeof nome);
                 dict_str(p, "CFBundleExecutable", exe, sizeof exe);
                 if (bid[0]) fprintf(out, "%s | %s | %s\n", bid, nome, exe);
+                if (oe) {
+                    char pd[1000];
+                    snprintf(pd, sizeof pd, "%s/%s/PlugIns", sub, e2->d_name);
+                    DIR *d3 = opendir(pd);
+                    if (d3) {
+                        struct dirent *e3;
+                        while ((e3 = readdir(d3))) {
+                            size_t l3 = strlen(e3->d_name);
+                            if (l3 < 7 || strcmp(e3->d_name + l3 - 6, ".appex") != 0) continue;
+                            char ip2[1100];
+                            snprintf(ip2, sizeof ip2, "%s/%s/Info.plist", pd, e3->d_name);
+                            CFDictionaryRef p2 = read_plist(ip2);
+                            if (!p2) continue;
+                            char eid[200] = "";
+                            dict_str(p2, "CFBundleIdentifier", eid, sizeof eid);
+                            if (eid[0]) fprintf(oe, "%s | %s\n", eid, bid);
+                            CFRelease(p2);
+                        }
+                        closedir(d3);
+                    }
+                }
                 CFRelease(p);
             }
             closedir(d2);
@@ -212,6 +235,7 @@ static void listar_apps(void) {
         closedir(d);
     }
     fclose(out);
+    if (oe) fclose(oe);
 }
 
 // ---------- config ----------
@@ -625,7 +649,7 @@ static int listar_pids(PInfo *out, int max) {
 }
 
 // roda um programa com saida num arquivo; devolve o codigo de saida (ou negativo em erro/tempo esgotado)
-static int run_cmd(const char *path, char *const argv[], const char *outfile) {
+static int run_cmd(const char *path, char *const argv[], const char *outfile, int max_s) {
     posix_spawn_file_actions_t fa;
     posix_spawn_file_actions_init(&fa);
     posix_spawn_file_actions_addopen(&fa, 1, outfile, O_WRONLY | O_CREAT | O_TRUNC, 0644);
@@ -635,7 +659,7 @@ static int run_cmd(const char *path, char *const argv[], const char *outfile) {
     posix_spawn_file_actions_destroy(&fa);
     if (rc != 0) return -1000 - rc;
     int st = 0;
-    for (int i = 0; i < 160; i++) {   // ate ~8 s
+    for (int i = 0; i < max_s * 20; i++) {
         pid_t r = waitpid(pid, &st, WNOHANG);
         if (r == pid) return WIFEXITED(st) ? WEXITSTATUS(st) : -2;
         usleep(50000);
@@ -643,6 +667,17 @@ static int run_cmd(const char *path, char *const argv[], const char *outfile) {
     kill(pid, SIGKILL);
     waitpid(pid, &st, 0);
     return -3;
+}
+
+static void primeira_linha(const char *file, char *out, size_t n);
+
+static void rodar_uicache(void) {
+    const char *u = access("/var/jb/usr/bin/uicache", X_OK) == 0 ? "/var/jb/usr/bin/uicache" : "uicache";
+    char *argv[] = { (char *)"uicache", (char *)"-a", NULL };
+    char out[300] = "";
+    int rc = run_cmd(u, argv, "/var/tmp/pm-uicache.out", 120);
+    primeira_linha("/var/tmp/pm-uicache.out", out, sizeof out);
+    xlog("UICACHE -a -> codigo %d %s", rc, out);
 }
 
 static const char *launchctl_path(void) {
@@ -684,7 +719,7 @@ static void bat_restaurar(void) {
         char plist[300], out[300] = "";
         snprintf(plist, sizeof plist, "/System/Library/LaunchDaemons/%s.plist", g_bat_labels[i]);
         char *argv[] = { (char *)"launchctl", (char *)"bootstrap", (char *)"system", plist, NULL };
-        int rc = run_cmd(launchctl_path(), argv, "/var/tmp/pm-launchctl.out");
+        int rc = run_cmd(launchctl_path(), argv, "/var/tmp/pm-launchctl.out", 8);
         primeira_linha("/var/tmp/pm-launchctl.out", out, sizeof out);
         xlog("BATERIA religar %s -> codigo %d %s", g_bat_labels[i], rc, out);
     }
@@ -709,7 +744,7 @@ static void aplicar_bateria(void) {
     if (!achou) return;
 
     char *argv[] = { (char *)"launchctl", (char *)"list", NULL };
-    int rc = run_cmd(launchctl_path(), argv, "/var/tmp/pm-launchctl.out");
+    int rc = run_cmd(launchctl_path(), argv, "/var/tmp/pm-launchctl.out", 8);
     if (rc != 0) { xlog("BATERIA launchctl list falhou (codigo %d)", rc); return; }
     FILE *f = fopen("/var/tmp/pm-launchctl.out", "r");
     if (!f) return;
@@ -727,7 +762,7 @@ static void aplicar_bateria(void) {
             char spec[340], out[300] = "";
             snprintf(spec, sizeof spec, "system/%s", label);
             char *argv2[] = { (char *)"launchctl", (char *)"bootout", spec, NULL };
-            int rc2 = run_cmd(launchctl_path(), argv2, "/var/tmp/pm-launchctl.out");
+            int rc2 = run_cmd(launchctl_path(), argv2, "/var/tmp/pm-launchctl.out", 8);
             primeira_linha("/var/tmp/pm-launchctl.out", out, sizeof out);
             xlog("BATERIA desligar %s (processo %s, pid %d) -> codigo %d %s", label, ALVOS_BATERIA[a], pid, rc2, out);
             if (rc2 == 0) {
@@ -806,9 +841,10 @@ static void achar_containers(void) {
     for (int i = 0; i < MAXAPPS; i++) { g_cont[i][0] = 0; g_near[i][0] = 0; }
     g_scan_abriu = 0; g_scan_dirs = 0; g_scan_ok = 0;
     const char *base = "/var/mobile/Containers/Data/Application";
+    errno = 0;
     DIR *d = opendir(base);
     g_last_scan = time(NULL);
-    if (!d) return;
+    if (!d) { g_scan_errno = errno; return; }
     g_scan_abriu = 1;
     struct dirent *e;
     while ((e = readdir(d))) {
@@ -924,6 +960,7 @@ static void escrever_estado_txt(void) {
     for (int i = 0; i < g_napps; i++) {
         fprintf(f, "- %s\n", g_apps[i]);
         if (!g_cont[i][0]) {
+            if (!g_scan_abriu) fprintf(f, "    (abrir a pasta de containers falhou: %s)\n", strerror(g_scan_errno));
             fprintf(f, "    container: nao encontrado | pasta de containers aberta: %s | pastas: %d | metadados lidos: %d%s%s\n",
                     g_scan_abriu ? "sim" : "NAO", g_scan_dirs, g_scan_ok, g_near[i][0] ? " | id parecido: " : "", g_near[i]);
             continue;
@@ -952,6 +989,7 @@ static void escrever_leiame(void) {
           "  DESATIVAR.txt -> crie este arquivo aqui (duplique este LEIA-ME e renomeie) para desligar\n"
           "                   o upscaler em TODOS os apps. Vale na proxima abertura de cada app.\n"
           "  REATIVAR.txt  -> liga de novo e limpa a guarda de falhas dos apps.\n"
+          "  UICACHE.txt   -> roda uicache -a (refaz o registro dos apps; resultado em experimentos.log).\n"
           "Se um jogo falhar 3 aberturas seguidas, o upscaler se desliga sozinho so para ele.\n", f);
     fclose(f);
 }
@@ -984,6 +1022,10 @@ int main(void) {
             achar_containers();
             limpar_guardas();
             forcar = 1;
+        }
+        if (existe_ctl("UICACHE.txt")) {
+            apagar_ctl("UICACHE.txt");
+            rodar_uicache();
         }
         int do_painel = gerar_config_de_prefs(forcar);
         int mudou = ler_config(forcar || do_painel);
