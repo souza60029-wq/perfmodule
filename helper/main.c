@@ -25,9 +25,10 @@
 #include <spawn.h>
 #include <stdarg.h>
 #include <dlfcn.h>
+#include <arpa/inet.h>
 #include <CoreFoundation/CoreFoundation.h>
 
-#define VERSAO "0.4.1"
+#define VERSAO "0.5.0"
 #define MAXAPPS 16
 #define FILTRO "/var/jb/Library/MobileSubstrate/DynamicLibraries/PerfUpscale.plist"
 #define ESTADO_DIR "/var/jb/var/mobile/Library/PerfModule"
@@ -990,11 +991,427 @@ static void escrever_leiame(void) {
           "                   o upscaler em TODOS os apps. Vale na proxima abertura de cada app.\n"
           "  REATIVAR.txt  -> liga de novo e limpa a guarda de falhas dos apps.\n"
           "  UICACHE.txt   -> roda uicache -a (refaz o registro dos apps; resultado em experimentos.log).\n"
+          "  ANALISAR.txt  -> analisa os apps que exigem iOS mais novo (relatorios na pasta compat/).\n"
+          "  ORFAOS_<bundle id>.txt / APAGAR_<bundle id>.txt -> lista / apaga sobras de extensoes (orfaos.txt).\n"
           "Se um jogo falhar 3 aberturas seguidas, o upscaler se desliga sozinho so para ele.\n", f);
     fclose(f);
 }
 
-int main(void) {
+// =====================================================================
+// Analise de compatibilidade: quais bibliotecas e simbolos um app novo precisa
+// e que este iOS nao tem. Roda num processo filho (pmhelper --analisar) porque
+// carrega frameworks do sistema. Relatorios em PerfModule-Logs/compat/.
+// =====================================================================
+#define PM_MH_MAGIC_64 0xfeedfacfU
+#define PM_FAT_CIGAM 0xbebafecaU
+#define PM_CPU_ARM64 0x0100000cU
+#define PM_LC_LOAD_DYLIB 0xcU
+#define PM_LC_LOAD_WEAK 0x80000018U
+#define PM_LC_REEXPORT 0x8000001fU
+#define PM_LC_LOAD_UPWARD 0x80000023U
+#define PM_LC_BUILD_VERSION 0x32U
+#define PM_LC_VERSION_MIN_IPHONEOS 0x25U
+#define PM_LC_CHAINED_FIXUPS 0x80000034U
+#define PM_LC_DYLD_INFO 0x22U
+#define PM_LC_DYLD_INFO_ONLY 0x80000022U
+#define PM_MINOS_DISPOSITIVO 0x000F0808U   /* 15.8.8 */
+#define PM_MAXDEPS 160
+
+typedef struct {
+    char path[400];
+    int weak;
+    int embutida;   /* dentro do proprio app (nao carregamos) */
+    int ok;
+    void *h;
+    char erro[260];
+} PDep;
+
+typedef struct { uint32_t magic, cputype, cpusubtype, filetype, ncmds, sizeofcmds, flags, reserved; } pm_mh64;
+typedef struct { char lib[400]; unsigned n_falta; } LibCont;
+
+static void fmt_minos(uint32_t v, char *out, size_t n) {
+    snprintf(out, n, "%u.%u.%u", v >> 16, (v >> 8) & 0xff, v & 0xff);
+}
+
+// acha o offset da fatia arm64 (0 se arquivo fino). -1 se nao achou
+static long achar_fatia(int fd) {
+    uint32_t m = 0;
+    if (pread(fd, &m, 4, 0) != 4) return -1;
+    if (m == PM_MH_MAGIC_64) return 0;
+    if (m != PM_FAT_CIGAM) return -1;
+    uint32_t hdr[2];
+    if (pread(fd, hdr, 8, 0) != 8) return -1;
+    uint32_t n = ntohl(hdr[1]);
+    long achada = -1;
+    for (uint32_t i = 0; i < n && i < 8; i++) {
+        uint32_t a[5];
+        if (pread(fd, a, 20, 8 + 20 * i) != 20) break;
+        if (ntohl(a[0]) != PM_CPU_ARM64) continue;
+        long off = (long)ntohl(a[2]);
+        if ((ntohl(a[1]) & 0xff) != 2) return off;   /* prefere arm64 puro */
+        achada = off;
+    }
+    return achada;
+}
+
+static void resolver_dep(PDep *d, const char *app_dir) {
+    char cand[3][900];
+    int nc = 0;
+    d->embutida = 0;
+    if (d->path[0] == '/') {
+        snprintf(cand[nc++], sizeof cand[0], "%s", d->path);
+    } else if (strncmp(d->path, "@rpath/", 7) == 0) {
+        const char *leaf = d->path + 7;
+        const char *bn = strrchr(leaf, '/');
+        bn = bn ? bn + 1 : leaf;
+        char emb[900];
+        snprintf(emb, sizeof emb, "%s/Frameworks/%s", app_dir, leaf);
+        if (access(emb, F_OK) == 0) { d->embutida = 1; d->ok = 1; return; }
+        snprintf(cand[nc++], sizeof cand[0], "/usr/lib/swift/%s", bn);
+        snprintf(cand[nc++], sizeof cand[0], "/System/Library/Frameworks/%s", leaf);
+    } else if (strncmp(d->path, "@executable_path/", 17) == 0 || strncmp(d->path, "@loader_path/", 13) == 0) {
+        const char *rest = d->path[1] == 'e' ? d->path + 17 : d->path + 13;
+        char emb[900];
+        snprintf(emb, sizeof emb, "%s/%s", app_dir, rest);
+        if (access(emb, F_OK) == 0) { d->embutida = 1; d->ok = 1; }
+        return;
+    } else {
+        return;
+    }
+    for (int i = 0; i < nc; i++) {
+        dlerror();
+        void *h = dlopen(cand[i], RTLD_LAZY | RTLD_LOCAL);
+        if (h) { d->h = h; d->ok = 1; return; }
+        const char *e = dlerror();
+        if (e && !d->erro[0]) snprintf(d->erro, sizeof d->erro, "%s", e);
+    }
+}
+
+// analisa um binario Mach-O. Devolve o minos (0 se nao leu). Escreve no relatorio rep e na lista miss.
+static uint32_t analisar_macho(const char *exe, const char *app_dir, const char *rotulo, int forcar, FILE *rep, FILE *miss) {
+    int fd = open(exe, O_RDONLY);
+    if (fd < 0) return 0;
+    long so = achar_fatia(fd);
+    if (so < 0) { close(fd); return 0; }
+    pm_mh64 mh;
+    if (pread(fd, &mh, sizeof mh, so) != (ssize_t)sizeof mh || mh.magic != PM_MH_MAGIC_64 || mh.sizeofcmds > 4 * 1024 * 1024) { close(fd); return 0; }
+    uint8_t *lc = malloc(mh.sizeofcmds);
+    if (!lc || pread(fd, lc, mh.sizeofcmds, so + (long)sizeof mh) != (ssize_t)mh.sizeofcmds) { free(lc); close(fd); return 0; }
+
+    static PDep deps[PM_MAXDEPS];
+    int nd = 0;
+    uint32_t minos = 0, cf_off = 0, cf_size = 0;
+    int tem_dyldinfo = 0;
+    uint32_t off = 0;
+    for (uint32_t i = 0; i < mh.ncmds; i++) {
+        if (off + 8 > mh.sizeofcmds) break;
+        uint32_t *c = (uint32_t *)(lc + off);
+        uint32_t cmd = c[0], sz = c[1];
+        if (sz < 8 || off + sz > mh.sizeofcmds) break;
+        if ((cmd == PM_LC_LOAD_DYLIB || cmd == PM_LC_LOAD_WEAK || cmd == PM_LC_REEXPORT || cmd == PM_LC_LOAD_UPWARD) && nd < PM_MAXDEPS && sz > 24) {
+            memset(&deps[nd], 0, sizeof deps[nd]);
+            uint32_t no = c[2];
+            if (no < sz) snprintf(deps[nd].path, sizeof deps[nd].path, "%.*s", (int)(sz - no), (char *)c + no);
+            deps[nd].weak = (cmd == PM_LC_LOAD_WEAK);
+            nd++;
+        } else if (cmd == PM_LC_BUILD_VERSION && sz >= 16) {
+            minos = c[3];
+        } else if (cmd == PM_LC_VERSION_MIN_IPHONEOS && sz >= 12) {
+            minos = c[2];
+        } else if (cmd == PM_LC_CHAINED_FIXUPS && sz >= 16) {
+            cf_off = c[2];
+            cf_size = c[3];
+        } else if (cmd == PM_LC_DYLD_INFO || cmd == PM_LC_DYLD_INFO_ONLY) {
+            tem_dyldinfo = 1;
+        }
+        off += sz;
+    }
+    free(lc);
+
+    if (!forcar && minos <= PM_MINOS_DISPOSITIVO) { close(fd); return minos; }
+    if (!rep) { close(fd); return minos; }
+
+    char mv[32];
+    fmt_minos(minos, mv, sizeof mv);
+    fprintf(rep, "\n==== %s | minos %s | %d dependencias\n", rotulo, mv, nd);
+
+    for (int i = 0; i < nd; i++) {
+        resolver_dep(&deps[i], app_dir);
+        fprintf(rep, "  %-6s %s%s%s%s\n", deps[i].ok ? (deps[i].embutida ? "EMBUT" : "OK") : "FALTA", deps[i].path,
+                deps[i].weak ? "  (fraca)" : "", (!deps[i].ok && deps[i].erro[0]) ? "  -> " : "", (!deps[i].ok) ? deps[i].erro : "");
+    }
+
+    unsigned total_falta = 0, total_fracos = 0;
+    static LibCont cont[PM_MAXDEPS + 1];
+    memset(cont, 0, sizeof cont);
+    if (cf_off && cf_size > 28 && cf_size < 64 * 1024 * 1024) {
+        uint8_t *cf = malloc(cf_size);
+        if (cf && pread(fd, cf, cf_size, so + (long)cf_off) == (ssize_t)cf_size) {
+            uint32_t *h = (uint32_t *)cf;
+            uint32_t imp_off = h[2], sym_off = h[3], imp_n = h[4], fmt = h[5];
+            size_t isz = fmt == 1 ? 4 : (fmt == 2 ? 8 : 16);
+            if (h[0] == 0 && imp_n < 400000 && fmt >= 1 && fmt <= 3 && imp_off + (uint64_t)imp_n * isz <= cf_size && sym_off < cf_size) {
+                for (uint32_t k = 0; k < imp_n; k++) {
+                    int ord = 0, weak = 0;
+                    uint32_t name_off = 0;
+                    if (fmt == 3) {
+                        uint64_t v;
+                        memcpy(&v, cf + imp_off + k * isz, sizeof v);
+                        int lib = (int)(v & 0xffff);
+                        ord = lib >= 0xfff0 ? (int)(int16_t)lib : lib;
+                        weak = (int)((v >> 16) & 1);
+                        name_off = (uint32_t)(v >> 32);
+                    } else {
+                        uint32_t v;
+                        memcpy(&v, cf + imp_off + k * isz, sizeof v);
+                        int lib = (int)(v & 0xff);
+                        ord = lib >= 0xf0 ? (int)(int8_t)lib : lib;
+                        weak = (int)((v >> 8) & 1);
+                        name_off = v >> 9;
+                    }
+                    if ((uint64_t)sym_off + name_off >= cf_size) continue;
+                    const char *nm = (const char *)(cf + sym_off + name_off);
+                    if (nm[0] != '_') continue;
+                    void *alvo = NULL;
+                    int checar = 1, lib_ausente = 0, lib_fraca = 0;
+                    const char *libname = "(busca plana)";
+                    if (ord >= 1 && ord <= nd) {
+                        PDep *d = &deps[ord - 1];
+                        libname = d->path;
+                        lib_fraca = d->weak;
+                        if (d->embutida) checar = 0;
+                        else if (!d->ok || !d->h) lib_ausente = 1;
+                        else alvo = d->h;
+                    } else if (ord == -2) {
+                        alvo = RTLD_DEFAULT;
+                    } else {
+                        checar = 0;
+                    }
+                    if (!checar) continue;
+                    int existe = 0;
+                    if (!lib_ausente) existe = dlsym(alvo, nm + 1) != NULL;
+                    if (existe) continue;
+                    if (weak || lib_fraca) { total_fracos++; continue; }
+                    total_falta++;
+                    int idx = (ord >= 1 && ord <= nd) ? ord - 1 : PM_MAXDEPS;
+                    if (!cont[idx].lib[0]) snprintf(cont[idx].lib, sizeof cont[idx].lib, "%s", libname);
+                    cont[idx].n_falta++;
+                    if (miss) fprintf(miss, "%s|%s\n", libname, nm);
+                    if (cont[idx].n_falta <= 60) {
+                        if (cont[idx].n_falta == 1)
+                            fprintf(rep, "\n  Simbolos que faltam em %s%s:\n", libname, lib_ausente ? "  [BIBLIOTECA AUSENTE]" : "");
+                        fprintf(rep, "      %s\n", nm);
+                    }
+                }
+            } else {
+                fprintf(rep, "  (tabela de fixups nao reconhecida: versao %u, formato %u)\n", h[0], fmt);
+            }
+        }
+        free(cf);
+    } else if (tem_dyldinfo) {
+        fprintf(rep, "  (binario no formato antigo de bind, sem fixups em cadeia: analise de simbolos ainda nao suportada)\n");
+    }
+    for (int i = 0; i <= PM_MAXDEPS; i++)
+        if (cont[i].n_falta > 60) fprintf(rep, "      ... e mais %u em %s\n", cont[i].n_falta - 60, cont[i].lib);
+    fprintf(rep, "\n  RESUMO %s: %u simbolos nao fracos faltando | %u fracos ausentes (ok)\n", rotulo, total_falta, total_fracos);
+    close(fd);
+    return minos;
+}
+
+static int modo_analise(void) {
+    escolher_saida();
+    char cdir[640];
+    snprintf(cdir, sizeof cdir, "%s/compat", g_out);
+    mkdir(cdir, 0755);
+    own(cdir);
+    const char *base = "/var/containers/Bundle/Application";
+    DIR *d = opendir(base);
+    if (!d) return 1;
+    int feitos = 0;
+    struct dirent *e;
+    while ((e = readdir(d))) {
+        if (e->d_name[0] == '.') continue;
+        char sub[600];
+        snprintf(sub, sizeof sub, "%s/%s", base, e->d_name);
+        DIR *d2 = opendir(sub);
+        if (!d2) continue;
+        struct dirent *e2;
+        while ((e2 = readdir(d2))) {
+            size_t l = strlen(e2->d_name);
+            if (l < 5 || strcmp(e2->d_name + l - 4, ".app") != 0) continue;
+            char appdir[900], ip[1000];
+            snprintf(appdir, sizeof appdir, "%s/%s", sub, e2->d_name);
+            snprintf(ip, sizeof ip, "%s/Info.plist", appdir);
+            CFDictionaryRef p = read_plist(ip);
+            if (!p) continue;
+            char bid[200] = "", exe[200] = "";
+            dict_str(p, "CFBundleIdentifier", bid, sizeof bid);
+            dict_str(p, "CFBundleExecutable", exe, sizeof exe);
+            CFRelease(p);
+            if (!bid[0] || !exe[0] || strncmp(bid, "com.apple.", 10) == 0) continue;
+            char exep[1100];
+            snprintf(exep, sizeof exep, "%s/%s", appdir, exe);
+            if (access(exep, F_OK) != 0) continue;
+
+            uint32_t minos = analisar_macho(exep, appdir, bid, 0, NULL, NULL);   /* so le o minos */
+            if (minos <= PM_MINOS_DISPOSITIVO) continue;
+
+            char rp[900], mp[900];
+            snprintf(rp, sizeof rp, "%s/%s.txt", cdir, bid);
+            snprintf(mp, sizeof mp, "%s/%s.faltando.txt", cdir, bid);
+            FILE *rep = fopen(rp, "w");
+            FILE *miss = fopen(mp, "w");
+            if (!rep) { if (miss) fclose(miss); continue; }
+            own(rp);
+            if (miss) own(mp);
+            char mv[32];
+            fmt_minos(minos, mv, sizeof mv);
+            fprintf(rep, "Compatibilidade de %s (minos %s, aparelho 15.8.8)\n", bid, mv);
+            analisar_macho(exep, appdir, bid, 1, rep, miss);
+
+            char fdir[1000];
+            snprintf(fdir, sizeof fdir, "%s/Frameworks", appdir);
+            DIR *d3 = opendir(fdir);
+            if (d3) {
+                struct dirent *e3;
+                while ((e3 = readdir(d3))) {
+                    size_t l3 = strlen(e3->d_name);
+                    char fexe[1200], rot[300];
+                    if (l3 > 10 && strcmp(e3->d_name + l3 - 10, ".framework") == 0) {
+                        char nome[200];
+                        snprintf(nome, sizeof nome, "%.*s", (int)(l3 - 10), e3->d_name);
+                        snprintf(fexe, sizeof fexe, "%s/%s/%s", fdir, e3->d_name, nome);
+                    } else if (l3 > 6 && strcmp(e3->d_name + l3 - 6, ".dylib") == 0) {
+                        snprintf(fexe, sizeof fexe, "%s/%s", fdir, e3->d_name);
+                    } else {
+                        continue;
+                    }
+                    snprintf(rot, sizeof rot, "embutida %s", e3->d_name);
+                    analisar_macho(fexe, appdir, rot, 1, rep, miss);
+                }
+                closedir(d3);
+            }
+            fclose(rep);
+            if (miss) fclose(miss);
+            feitos++;
+        }
+        closedir(d2);
+    }
+    closedir(d);
+    FILE *f = open_out("compat/_feito.txt", "w");
+    if (f) { fprintf(f, "analise concluida: %d apps incompativeis analisados\n", feitos); fclose(f); }
+    return 0;
+}
+
+// =====================================================================
+// Containers orfaos (sobras de apps/extensoes que travam instalacoes).
+// ORFAOS_<prefixo>.txt  -> lista em orfaos.txt
+// APAGAR_<prefixo>.txt  -> apaga containers de extensoes "<prefixo>.*" que nao estao instaladas
+// =====================================================================
+static int apagar_arvore(const char *path, int prof) {
+    if (prof > 12) return -1;
+    struct stat st;
+    if (lstat(path, &st) != 0) return -1;
+    if (S_ISDIR(st.st_mode)) {
+        DIR *d = opendir(path);
+        if (d) {
+            struct dirent *e;
+            while ((e = readdir(d))) {
+                if (!strcmp(e->d_name, ".") || !strcmp(e->d_name, "..")) continue;
+                char c[1400];
+                snprintf(c, sizeof c, "%s/%s", path, e->d_name);
+                apagar_arvore(c, prof + 1);
+            }
+            closedir(d);
+        }
+        return rmdir(path);
+    }
+    return unlink(path);
+}
+
+static int ext_instalada(const char *id) {
+    char p[640];
+    snprintf(p, sizeof p, "%s/extensoes_instaladas.txt", g_out);
+    FILE *f = fopen(p, "r");
+    if (!f) return 0;
+    char l[400];
+    int achou = 0;
+    size_t n = strlen(id);
+    while (fgets(l, sizeof l, f))
+        if (strncmp(l, id, n) == 0 && (l[n] == ' ' || l[n] == '\n')) { achou = 1; break; }
+    fclose(f);
+    return achou;
+}
+
+static void processar_orfaos(void) {
+    DIR *d = opendir(g_out);
+    if (!d) return;
+    char nomes[8][300];
+    int modos[8], nn = 0;
+    struct dirent *e;
+    while ((e = readdir(d)) && nn < 8) {
+        int apagar = strncmp(e->d_name, "APAGAR_", 7) == 0;
+        int listar = strncmp(e->d_name, "ORFAOS_", 7) == 0;
+        if (!apagar && !listar) continue;
+        char pref[300];
+        snprintf(pref, sizeof pref, "%s", e->d_name + 7);
+        size_t l = strlen(pref);
+        if (l > 4 && strcmp(pref + l - 4, ".txt") == 0) pref[l - 4] = 0;
+        snprintf(nomes[nn], sizeof nomes[0], "%s", pref);
+        modos[nn++] = apagar;
+        char cp[640];
+        snprintf(cp, sizeof cp, "%s/%s", g_out, e->d_name);
+        unlink(cp);
+    }
+    closedir(d);
+    for (int k = 0; k < nn; k++) {
+        const char *pref = nomes[k];
+        size_t pl = strlen(pref);
+        if (pl < 8 || strncmp(pref, "com.apple.", 10) == 0 || !id_valido(pref)) {
+            xlog("ORFAOS prefixo recusado: %s", pref);
+            continue;
+        }
+        if (modos[k]) listar_apps();   /* atualiza extensoes_instaladas.txt */
+        const char *bases[] = { "/var/mobile/Containers/Data/Application", "/var/mobile/Containers/Data/PluginKitPlugin",
+                                "/var/containers/Bundle/Application", "/var/containers/Bundle/PluginKitPlugin",
+                                "/var/mobile/Containers/Shared/AppGroup", NULL };
+        FILE *lf = open_out("orfaos.txt", "a");
+        int apagados = 0;
+        for (int b = 0; bases[b]; b++) {
+            DIR *db = opendir(bases[b]);
+            if (!db) { xlog("ORFAOS nao abriu %s: %s", bases[b], strerror(errno)); continue; }
+            struct dirent *eb;
+            while ((eb = readdir(db))) {
+                if (eb->d_name[0] == '.') continue;
+                char meta[900], dir[900];
+                snprintf(dir, sizeof dir, "%s/%s", bases[b], eb->d_name);
+                snprintf(meta, sizeof meta, "%s/.com.apple.mobile_container_manager.metadata.plist", dir);
+                CFDictionaryRef p = read_plist(meta);
+                if (!p) continue;
+                char id[260] = "";
+                dict_str(p, "MCMMetadataIdentifier", id, sizeof id);
+                CFRelease(p);
+                if (strncmp(id, pref, pl) != 0 || (id[pl] != '.' && id[pl] != 0)) continue;
+                int principal = (id[pl] == 0);
+                if (lf) fprintf(lf, "[%s] %s | id=%s%s\n", modos[k] ? "APAGAR" : "LISTAR", dir, id, principal ? " (app principal)" : "");
+                if (!modos[k]) continue;
+                if (principal) { if (lf) fprintf(lf, "    -> mantido (app principal)\n"); continue; }
+                if (ext_instalada(id)) { if (lf) fprintf(lf, "    -> mantido (extensao instalada)\n"); continue; }
+                int rc = apagar_arvore(dir, 0);
+                xlog("ORFAOS apagou %s (id %s) -> %d", dir, id, rc);
+                if (lf) fprintf(lf, "    -> apagado (codigo %d)\n", rc);
+                apagados++;
+            }
+            closedir(db);
+        }
+        if (lf) fclose(lf);
+        xlog("ORFAOS %s '%s': %d apagados", modos[k] ? "APAGAR" : "LISTAR", pref, apagados);
+        if (modos[k] && apagados) rodar_uicache();
+    }
+}
+
+int main(int argc, char **argv) {
+    if (argc > 1 && strcmp(argv[1], "--analisar") == 0) return modo_analise();
     signal(SIGTERM, on_sig);
     signal(SIGINT, on_sig);
     escolher_saida();
@@ -1027,6 +1444,13 @@ int main(void) {
             apagar_ctl("UICACHE.txt");
             rodar_uicache();
         }
+        if (existe_ctl("ANALISAR.txt")) {
+            apagar_ctl("ANALISAR.txt");
+            char *argv_a[] = { (char *)"pmhelper", (char *)"--analisar", NULL };
+            int rca = run_cmd("/var/jb/usr/local/libexec/pmhelper", argv_a, "/var/tmp/pm-analisar.out", 240);
+            xlog("ANALISAR (compatibilidade dos apps incompativeis) -> codigo %d (relatorios em compat/)", rca);
+        }
+        processar_orfaos();
         int do_painel = gerar_config_de_prefs(forcar);
         int mudou = ler_config(forcar || do_painel);
         time_t agora = time(NULL);
